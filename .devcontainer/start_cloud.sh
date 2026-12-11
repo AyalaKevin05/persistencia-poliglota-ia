@@ -44,7 +44,8 @@ if ! command -v cloudflared >/dev/null 2>&1; then
 fi
 
 pkill -f "cloudflared tunnel" >/dev/null 2>&1 || true
-nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 >/tmp/cloudflared.log 2>&1 &
+: > /tmp/cloudflared.log
+nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8000 >/tmp/cloudflared.log 2>&1 &
 
 PUBLIC_URL=""
 for i in $(seq 1 15); do
