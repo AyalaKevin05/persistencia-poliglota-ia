@@ -1,14 +1,13 @@
 {
   "name": "Persistencia Poliglota con Agentes de IA",
-  "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
-  "features": {
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {
-      "moby": false,
-      "installDockerBuildx": true
-    }
-  },
-  "postCreateCommand": "pip install --upgrade pip && pip install -r requirements.txt && if [ ! -f .env ]; then cp .env.example .env; fi",
-  "forwardPorts": [8000, 7474, 7687, 5435, 3307, 27017, 9042],
+  "dockerComposeFile": [
+    "../docker-compose.yml",
+    "docker-compose.codespaces.yml"
+  ],
+  "service": "app",
+  "workspaceFolder": "/workspaces/persistencia-poliglota-ia",
+  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt",
+  "forwardPorts": [8000, 7474, 7687],
   "portsAttributes": {
     "8000": {
       "label": "Interfaz Web Django (Poliglota IA)",
