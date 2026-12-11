@@ -1,0 +1,12 @@
+Django>=5.1,<5.3
+python-dotenv>=1.0.1
+google-genai>=1.5.0
+sqlglot>=25.20.0
+psycopg[binary]>=3.2.0
+PyMySQL>=1.1.1
+cryptography>=43.0.0
+pymongo>=4.9.0
+cassandra-driver>=3.29.2
+pyasyncore>=1.0.4
+neo4j>=5.25.0
+Faker>=30.0.0

@@ -1,0 +1,140 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Persistencia Políglota con Agentes de IA | Bases de Datos II</title>
+  <link rel="stylesheet" href="{% static 'webapp/styles.css' %}" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1 class="brand-title">Orquestador Multi-Agente de Persistencia Políglota</h1>
+      <p class="brand-sub">Politécnico Colombiano Jaime Isaza Cadavid — Bases de Datos II (SQL → MongoDB · Cassandra · Neo4j)</p>
+    </div>
+    <div class="health-strip">
+      <span class="health-pill" id="pill-gemini"><span class="dot" id="dot-gemini"></span>Gemini IA</span>
+      <span class="health-pill" id="pill-postgresql"><span class="dot" id="dot-postgresql"></span>PostgreSQL</span>
+      <span class="health-pill" id="pill-mysql"><span class="dot" id="dot-mysql"></span>MySQL</span>
+      <span class="health-pill" id="pill-mongodb"><span class="dot" id="dot-mongodb"></span>MongoDB</span>
+      <span class="health-pill" id="pill-cassandra"><span class="dot" id="dot-cassandra"></span>Cassandra</span>
+      <span class="health-pill" id="pill-neo4j"><span class="dot" id="dot-neo4j"></span>Neo4j</span>
+      <button type="button" class="btn-secondary" id="refreshHealthBtn" style="padding:0.3rem 0.65rem; font-size:0.75rem;">Verificar</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="globalErrorBox" class="alert-error" style="display:none;"></div>
+
+    <section class="workspace-grid">
+      <!-- Módulo 1 y 2: Carga, previsualización SQL y control de volumen -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">1. Carga y Previsualización del Script SQL</h2>
+          <span id="loadedFileName" style="font-size:0.8rem; color:#38bdf8;">Entrada manual / lista para cargar</span>
+        </div>
+
+        <div class="controls-row">
+          <label class="file-label" for="sqlFileInput">📂 Cargar archivo .sql</label>
+          <input type="file" id="sqlFileInput" accept=".sql,.txt" />
+
+          <select id="exampleSelect">
+            <option value="">-- O cargar script de prueba con errores --</option>
+            {% for ex in examples %}
+              <option value="{{ ex }}">{{ ex }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <textarea id="sqlEditor" class="sql-editor" placeholder="Carga un archivo .sql (MySQL o PostgreSQL) o pega aquí tu script DDL..."></textarea>
+
+        <div class="volume-box">
+          <div>
+            <strong style="font-size:0.9rem;">Registros sintéticos por tabla</strong>
+            <div style="font-size:0.78rem; color:#94a3b8;">Rango validado: 1 a 50 registros exactos respetando PK/FK</div>
+          </div>
+          <div class="volume-controls">
+            <input type="range" id="recordsRange" min="1" max="50" value="6" />
+            <input type="number" id="recordsNumber" min="1" max="50" value="6" />
+          </div>
+          <button type="button" class="btn-primary" id="runPipelineBtn">▶ Ejecutar Flujo Políglota Completo</button>
+        </div>
+      </div>
+
+      <!-- Módulo 3: Panel de ejecución y consola en tiempo real -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">2. Estado del Flujo Multi-Agente en Tiempo Real</h2>
+          <span id="progressPctLabel" style="font-weight:700; color:#38bdf8;">0%</span>
+        </div>
+
+        <div class="progress-track">
+          <div class="progress-fill" id="progressBarFill"></div>
+        </div>
+
+        <div class="stages-list">
+          {% for st in stages %}
+            <div class="stage-chip" id="chip-{{ st.id }}">
+              <span>{{ st.name }}</span>
+              <strong class="stage-state">Pendiente</strong>
+            </div>
+          {% endfor %}
+        </div>
+
+        <div style="font-size:0.8rem; color:#94a3b8; margin-bottom:0.35rem;">Consola de eventos de los agentes (hilo asíncrono):</div>
+        <div class="console-box" id="consoleLogs">
+          <div class="log-entry" style="color:#64748b;">Esperando ejecución de un script SQL...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Módulo 4: Visor de Auditoría y Resultados -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">3. Visor de Auditoría, Esquema Verificado y Modelado NoSQL</h2>
+      </div>
+
+      <div class="tabs-bar">
+        <button type="button" class="tab-btn active" data-target="tab-sql">Dialecto y SQL Corregido</button>
+        <button type="button" class="tab-btn" data-target="tab-rel">Esquema SQL y Poblado (information_schema)</button>
+        <button type="button" class="tab-btn" data-target="tab-mongo">MongoDB (Documental)</button>
+        <button type="button" class="tab-btn" data-target="tab-cassandra">Apache Cassandra (Columnar)</button>
+        <button type="button" class="tab-btn" data-target="tab-neo4j">Neo4j (Grafos)</button>
+      </div>
+
+      <div id="tab-sql" class="tab-pane active">
+        <div id="pane-sql-content" style="color:#94a3b8; font-size:0.9rem;">
+          Ejecuta el flujo para inspeccionar el dialecto detectado, los puntajes por patrón, la validación ROLLBACK y el script SQL corregido frente al original.
+        </div>
+      </div>
+
+      <div id="tab-rel" class="tab-pane">
+        <div id="pane-relational-content" style="color:#94a3b8; font-size:0.9rem;">
+          Aquí se mostrarán las tablas, llaves primarias (PK), llaves foráneas (FK) leídas desde <code>information_schema</code> y los registros sintéticos generados.
+        </div>
+      </div>
+
+      <div id="tab-mongo" class="tab-pane">
+        <div id="pane-mongo-content" style="color:#94a3b8; font-size:0.9rem;">
+          Aquí aparecerá la justificación de modelado documental (subdocumentos embebidos vs. referencias) y los documentos insertados en MongoDB.
+        </div>
+      </div>
+
+      <div id="tab-cassandra" class="tab-pane">
+        <div id="pane-cassandra-content" style="color:#94a3b8; font-size:0.9rem;">
+          Aquí aparecerá el diseño desnormalizado Query-Driven, las claves de partición/agrupamiento elegidas y las tablas CQL cargadas en Apache Cassandra.
+        </div>
+      </div>
+
+      <div id="tab-neo4j" class="tab-pane">
+        <div id="pane-neo4j-content" style="color:#94a3b8; font-size:0.9rem;">
+          Aquí aparecerán las etiquetas de nodos, relaciones dirigidas (FKs y tablas puente con propiedades) y consultas Cypher cargadas en Neo4j.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="{% static 'webapp/app.js' %}"></script>
+</body>
+</html>

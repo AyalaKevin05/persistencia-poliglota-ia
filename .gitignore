@@ -1,0 +1,32 @@
+# Entorno virtual
+venv/
+.venv/
+env/
+
+# Variables de entorno y secretos (NUNCA subir GEMINI_API_KEY)
+.env
+.env.local
+
+# Caché de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# Base de datos local de sesiones/estado de Django y archivos temporales
+db.sqlite3
+db.sqlite3-journal
+tmp/
+temp/
+media/
+logs/
+*.log
+
+# Volúmenes locales de Docker (si se montan en carpeta)
+docker_data/
+
+# IDEs y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
