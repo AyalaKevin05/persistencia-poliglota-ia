@@ -477,6 +477,11 @@ function renderStage6(s6) {
     ),
   ].join("");
 
+  let neo4jUrl = ex.browser_url;
+  if (window.location.hostname.endsWith(".app.github.dev")) {
+    neo4jUrl = window.location.origin.replace("-8000.app.github.dev", "-7474.app.github.dev");
+  }
+
   container.innerHTML = `
     <div class="justification-box">
       <strong>Justificación del Grafo de Propiedades en Neo4j:</strong><br>
@@ -488,7 +493,7 @@ function renderStage6(s6) {
       <div class="metric-card">
         <div class="metric-label">Inspección Visual</div>
         <div style="margin-top:0.35rem;">
-          <a href="${escapeHtml(ex.browser_url)}" target="_blank" style="color:#38bdf8; font-weight:700;">Abrir Neo4j Browser ↗</a>
+          <a href="${escapeHtml(neo4jUrl)}" target="_blank" style="color:#38bdf8; font-weight:700;">Abrir Neo4j Browser ↗</a>
         </div>
       </div>
     </div>
