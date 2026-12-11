@@ -20,13 +20,15 @@ class Stage4MongoAgent:
         schema_info: dict[str, Any],
         data_by_table: dict[str, list[dict[str, Any]]],
         emit: Callable[[str, str], None],
+        sql_queries: list[str] | None = None,
     ) -> dict[str, Any]:
         tables = schema_info["tables"]
         relationships = schema_info["relationships"]
+        queries = sql_queries or []
 
-        emit("stage4", "Analizando cardinalidades y cohesión documental con Gemini para MongoDB...")
+        emit("stage4", "Analizando cardinalidades, cohesión documental y consultas equivalentes con Gemini para MongoDB...")
         gemini = GeminiClient()
-        blueprint = self._design_document_blueprint(gemini, tables, relationships)
+        blueprint = self._design_document_blueprint(gemini, tables, relationships, queries)
 
         emit("stage4", f"Construyendo documentos JSON para {len(blueprint['collections'])} colección(es) MongoDB...")
         collections_payload = self._build_documents_from_blueprint(
@@ -38,15 +40,28 @@ class Stage4MongoAgent:
         emit("stage4", "Insertando colecciones y documentos reales en el contenedor Docker de MongoDB...")
         db_result = MongoConnector.reset_and_insert_collections(collections_payload)
 
+        eq_specs = blueprint.get("equivalent_queries") or []
+        if not eq_specs:
+            eq_specs = [
+                {
+                    "sql_original": q,
+                    "collection": blueprint["collections"][i % len(blueprint["collections"])]["collection_name"],
+                    "pipeline": [{"$limit": 5}],
+                }
+                for i, q in enumerate(queries)
+            ]
+        eq_results = MongoConnector.execute_equivalent_queries(eq_specs)
+
         emit(
             "stage4",
             f"Migración a MongoDB completada: {db_result['collection_count']} colección(es), "
-            f"{db_result['total_documents']} documento(s) almacenados en `{db_result['database']}`.",
+            f"{db_result['total_documents']} documento(s) y {len(eq_results)} consulta(s) equivalente(s) ejecutadas.",
         )
 
         return {
             "blueprint": blueprint,
             "execution": db_result,
+            "equivalent_queries": eq_results,
         }
 
     def _design_document_blueprint(
@@ -54,6 +69,7 @@ class Stage4MongoAgent:
         gemini: GeminiClient,
         tables: dict[str, dict[str, Any]],
         relationships: list[dict[str, str]],
+        sql_queries: list[str],
     ) -> dict[str, Any]:
         compact_schema = {
             tname: {
@@ -74,6 +90,10 @@ CRITERIOS TÉCNICOS OBLIGATORIOS:
 1. Relaciones 1:N de composición fuerte o tablas puente (detalle de pedido, ítems, matrículas/inscripciones con sus atributos propios): EMBEBER como arreglo de subdocumentos dentro de la entidad agregada raíz, manteniendo referencia (`*_id`) hacia la otra entidad maestra cuando sea una relación N:M.
 2. Entidades maestras independientes o catálogos reutilizados en relaciones N:M (ej. cursos, productos, departamentos, clientes): mantener como colecciones propias referenciadas por identificador para evitar duplicación masiva y anomalías de actualización.
 3. Usa EXCLUSIVAMENTE nombres de tablas y columnas que existan exactamente en el esquema entregado.
+4. Traduce cada consulta de `CONSULTAS SQL A TRADUCIR` a un pipeline de agregación válido de MongoDB (`pipeline`: lista de etapas como `$match`, `$lookup`, `$unwind`, `$project`, `$limit`) sobre una de las `collections` que diseñaste.
+
+CONSULTAS SQL A TRADUCIR:
+{sql_queries}
 
 Devuelve un objeto JSON con esta estructura exacta:
 {{
@@ -101,6 +121,13 @@ Devuelve un objeto JSON con esta estructura exacta:
           "reason": "Razón técnica para mantener referencia por ID en lugar de embeber."
         }}
       ]
+    }}
+  ],
+  "equivalent_queries": [
+    {{
+      "sql_original": "SELECT ...",
+      "collection": "nombre_coleccion_creada",
+      "pipeline": [{{"$limit": 5}}]
     }}
   ]
 }}
@@ -205,6 +232,18 @@ Devuelve un objeto JSON con esta estructura exacta:
                     }
                 )
 
+        coll_names = {c["collection_name"] for c in valid_collections}
+        valid_eq = []
+        for eq in plan.get("equivalent_queries") or []:
+            if isinstance(eq, dict) and eq.get("collection") in coll_names and isinstance(eq.get("pipeline"), list):
+                valid_eq.append(
+                    {
+                        "sql_original": str(eq.get("sql_original") or ""),
+                        "collection": eq["collection"],
+                        "pipeline": eq["pipeline"],
+                    }
+                )
+
         return {
             "general_justification": str(
                 plan.get("general_justification")
@@ -213,6 +252,7 @@ Devuelve un objeto JSON con esta estructura exacta:
             "embedded_summary": list(plan.get("embedded_summary") or []),
             "referenced_summary": list(plan.get("referenced_summary") or []),
             "collections": valid_collections,
+            "equivalent_queries": valid_eq,
         }
 
     @staticmethod

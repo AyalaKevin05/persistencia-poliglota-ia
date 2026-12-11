@@ -65,6 +65,8 @@ class Stage3SyntheticPopulatorAgent:
         schema_info: dict[str, Any],
         records_per_table: int,
         emit: Callable[[str, str], None],
+        deferred_calls: list[str] | None = None,
+        deferred_queries: list[str] | None = None,
     ) -> dict[str, Any]:
         tables = schema_info["tables"]
         order = self.topological_sort(tables)
@@ -113,6 +115,34 @@ class Stage3SyntheticPopulatorAgent:
                 f"Tabla `{tname}` poblada y verificada: {len(inserted_rows)}/{records_per_table} registros reales.",
             )
 
+        # Ejecutar procedimientos almacenados (CALL) y consultas SELECT del script tras poblar
+        calls_list = deferred_calls or []
+        queries_list = deferred_queries or []
+        if calls_list:
+            emit("stage3", f"Ejecutando {len(calls_list)} llamada(s) a procedimientos almacenados (`CALL`)...")
+        sql_query_results = SQLConnector.execute_PostPopulation_Statements(
+            dialect=dialect,
+            call_statements=calls_list,
+            select_queries=queries_list,
+            table_names=order,
+        )
+
+        # Si hubo llamadas CALL (que pueden hacer UPDATE/INSERT reales en tablas), refrescar datos persistidos
+        if calls_list:
+            for idx_rep, tname in enumerate(order):
+                refreshed = SQLConnector.fetch_table_rows(dialect, tname)
+                persisted_data[tname] = refreshed
+                table_reports[idx_rep]["inserted"] = len(refreshed)
+                table_reports[idx_rep]["sample_rows"] = refreshed[:5]
+
+        effective_selects = [
+            item["query"] for item in sql_query_results if item["kind"] == "select_query"
+        ]
+        emit(
+            "stage3",
+            f"Ejecutadas {len(sql_query_results)} sentencia(s) de verificación/consulta en el motor SQL.",
+        )
+
         total_inserted = sum(len(rows) for rows in persisted_data.values())
         return {
             "topological_order": order,
@@ -120,6 +150,8 @@ class Stage3SyntheticPopulatorAgent:
             "total_records_inserted": total_inserted,
             "table_reports": table_reports,
             "data_by_table": persisted_data,
+            "sql_query_results": sql_query_results,
+            "effective_select_queries": effective_selects,
         }
 
     def _generate_all_tables_batch_with_gemini(

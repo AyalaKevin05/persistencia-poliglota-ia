@@ -30,10 +30,14 @@ class Stage2MaterializerInspectorAgent:
         for tname, tmeta in schema_info["tables"].items():
             tmeta["role"] = classifications[tname]
 
+        routines_cnt = len(schema_info.get("routines", []))
+        calls_cnt = len(mat_info.get("deferred_calls", []))
+        queries_cnt = len(mat_info.get("deferred_queries", []))
         emit(
             "stage2",
-            f"Inspección completada: {schema_info['table_count']} tabla(s) y "
-            f"{len(schema_info['relationships'])} llave(s) foránea(s) verificadas en `information_schema`.",
+            f"Inspección `information_schema`: {schema_info['table_count']} tabla(s), "
+            f"{len(schema_info['relationships'])} FK(s), {routines_cnt} procedimiento(s)/función(es) "
+            f"y {calls_cnt + queries_cnt} consulta(s)/CALL detectadas.",
         )
 
         return {

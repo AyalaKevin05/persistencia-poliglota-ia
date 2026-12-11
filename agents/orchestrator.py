@@ -174,6 +174,7 @@ class PipelineOrchestrator:
             cls._set_stage_state(job_id, "stage2", "completed", 38)
 
             schema_info = res2["schema"]
+            mat_info = res2["materialization"]
 
             # --- ETAPA 3 ---
             current_stage = "stage3"
@@ -183,11 +184,14 @@ class PipelineOrchestrator:
                 schema_info=schema_info,
                 records_per_table=records_per_table,
                 emit=emit,
+                deferred_calls=mat_info.get("deferred_calls", []),
+                deferred_queries=mat_info.get("deferred_queries", []),
             )
             cls._store_stage_result(job_id, "stage3", res3)
             cls._set_stage_state(job_id, "stage3", "completed", 58)
 
             data_by_table = res3["data_by_table"]
+            effective_selects = res3.get("effective_select_queries", [])
 
             # --- ETAPA 4 (MongoDB) ---
             current_stage = "stage4"
@@ -196,6 +200,7 @@ class PipelineOrchestrator:
                 schema_info=schema_info,
                 data_by_table=data_by_table,
                 emit=emit,
+                sql_queries=effective_selects,
             )
             cls._store_stage_result(job_id, "stage4", res4)
             cls._set_stage_state(job_id, "stage4", "completed", 74)
@@ -207,6 +212,7 @@ class PipelineOrchestrator:
                 schema_info=schema_info,
                 data_by_table=data_by_table,
                 emit=emit,
+                sql_queries=effective_selects,
             )
             cls._store_stage_result(job_id, "stage5", res5)
             cls._set_stage_state(job_id, "stage5", "completed", 90)
@@ -218,6 +224,7 @@ class PipelineOrchestrator:
                 schema_info=schema_info,
                 data_by_table=data_by_table,
                 emit=emit,
+                sql_queries=effective_selects,
             )
             cls._store_stage_result(job_id, "stage6", res6)
             cls._set_stage_state(job_id, "stage6", "completed", 100)

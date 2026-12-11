@@ -24,32 +24,38 @@ class Stage1DetectorFixerAgent:
 
     # Patrones ponderados evaluados únicamente sobre código SQL limpio (sin comentarios ni literales)
     MYSQL_PATTERNS: list[tuple[str, str, int]] = [
-        ("Identificadores con backticks (`tabla`)", r"`[a-zA-Z_][a-zA-Z0-9_]*`", 4),
+        ("Identificadores con backticks (`tabla`)", r"`[a-zA-Z_][a-zA-Z0-9_$]*`", 5),
         ("Cláusula AUTO_INCREMENT", r"\bAUTO_INCREMENT\b", 6),
         ("Motor de almacenamiento ENGINE=InnoDB/MyISAM", r"\bENGINE\s*=\s*(?:InnoDB|MyISAM|MEMORY)\b", 6),
-        ("Modificador UNSIGNED / ZEROFILL", r"\b(?:UNSIGNED|ZEROFILL)\b", 4),
+        ("Directiva DELIMITER (procedimientos MySQL)", r"\bDELIMITER\s+\S+", 5),
+        ("Cláusula ON DUPLICATE KEY UPDATE", r"\bON\s+DUPLICATE\s+KEY\s+UPDATE\b", 5),
+        ("Comandos SHOW TABLES/DATABASES/COLUMNS", r"\bSHOW\s+(?:FULL\s+)?(?:TABLES|DATABASES|COLUMNS|CREATE\s+TABLE)\b", 5),
+        ("Modificador UNSIGNED / ZEROFILL", r"\b(?:UNSIGNED|ZEROFILL)\b", 5),
         ("Tipos enteros/texto propios de MySQL (TINYINT/MEDIUMINT/LONGTEXT)", r"\b(?:TINYINT|MEDIUMINT|LONGTEXT|MEDIUMTEXT|TINYTEXT)\b", 4),
-        ("Tipo DATETIME nativo de MySQL", r"\bDATETIME\b", 4),
+        ("Tipo DATETIME nativo de MySQL", r"\bDATETIME(?:\s*\(\d+\))?\b", 3),
         ("Tipo ENUM(...) o SET(...) en columna", r"\b(?:ENUM|SET)\s*\(", 4),
         ("Trigger temporal ON UPDATE CURRENT_TIMESTAMP", r"\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b", 5),
-        ("Configuración CHARSET / COLLATE utf8mb4", r"\b(?:DEFAULT\s+CHARSET|CHARSET\s*=|CHARACTER\s+SET\s+utf8|COLLATE\s*=?\s*utf8)", 4),
-        ("Sentencia USE <base_datos>", r"(?:^|;)\s*USE\s+[`a-zA-Z_]", 3),
-        ("Función IFNULL()", r"\bIFNULL\s*\(", 2),
+        ("Configuración CHARSET / COLLATE utf8mb4", r"\b(?:DEFAULT\s+CHARSET|CHARSET\s*=|CHARACTER\s+SET\s+\w+|COLLATE\s*=?\s*utf8)", 5),
+        ("Funciones MySQL (IFNULL / GROUP_CONCAT / DATE_FORMAT / LAST_INSERT_ID)", r"\b(?:IFNULL|GROUP_CONCAT|DATE_FORMAT|LAST_INSERT_ID)\s*\(", 3),
+        ("Paginación MySQL LIMIT offset, count", r"\bLIMIT\s+\d+\s*,\s*\d+\b", 3),
+        ("Sentencia USE <base_datos>", r"(?:^|;)\s*USE\s+[`a-zA-Z_]", 2),
     ]
 
     POSTGRES_PATTERNS: list[tuple[str, str, int]] = [
         ("Secuencias SERIAL / BIGSERIAL / SMALLSERIAL", r"\b(?:BIGSERIAL|SMALLSERIAL|SERIAL)\b", 6),
-        ("Identidad estándar GENERATED ... AS IDENTITY", r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b", 5),
+        ("Bloques dollar-quoted $$...$$ (procedimientos PG)", r"\$[a-zA-Z_]*\$.*?\$[a-zA-Z_]*\$", 5),
+        ("Rutinas LANGUAGE plpgsql", r"\bLANGUAGE\s+plpgsql\b", 5),
+        ("Cláusula ON CONFLICT", r"\bON\s+CONFLICT\b", 5),
+        ("Identidad estándar GENERATED ... AS IDENTITY", r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b", 4),
         ("Tipos temporales TIMESTAMPTZ / WITH TIME ZONE", r"\b(?:TIMESTAMPTZ|TIMESTAMP\s+WITH(?:OUT)?\s+TIME\s+ZONE)\b", 5),
         ("Tipos nativos PostgreSQL (JSONB / BYTEA / UUID / MONEY)", r"\b(?:JSONB|BYTEA|UUID|TSVECTOR|INET|CIDR)\b", 5),
         ("Declaración CREATE TYPE ... AS ENUM", r"\bCREATE\s+TYPE\s+\S+\s+AS\s+ENUM\b", 6),
-        ("Operador de casteo PostgreSQL (::tipo)", r"::[a-zA-Z_][a-zA-Z0-9_]*", 5),
+        ("Operador de casteo PostgreSQL (::tipo)", r"::[a-zA-Z_][a-zA-Z0-9_\[\]]*", 5),
         ("Arreglos nativos (tipo[] o ARRAY)", r"(?:[a-zA-Z0-9_]\s*\[\s*\]|\bARRAY\s*\[)", 4),
-        ("Operador ILIKE insensible a mayúsculas", r"\bILIKE\b", 4),
-        ("Extensiones o funciones UUID PG (CREATE EXTENSION / gen_random_uuid)", r"\b(?:CREATE\s+EXTENSION|gen_random_uuid\s*\(|uuid_generate_v4\s*\()", 5),
+        ("Operador ILIKE insensible a mayúsculas", r"\bILIKE\b", 5),
+        ("Extensiones o funciones PG (CREATE EXTENSION / STRING_AGG / ARRAY_AGG / DATE_TRUNC)", r"\b(?:CREATE\s+EXTENSION|gen_random_uuid\s*\(|uuid_generate_v4\s*\(|STRING_AGG\s*\(|ARRAY_AGG\s*\(|DATE_TRUNC\s*\()", 5),
         ("Cláusula RETURNING", r"\bRETURNING\b", 4),
         ("Esquema public / search_path / meta-comando \\c", r"(?:\bSET\s+search_path\b|\bpublic\.[a-zA-Z_]|\bREFERENCES\s+public\.|\\c\s+\w+)", 4),
-        ("Tipo TEXT combinado con CHECK / REFERENCES estilo PG", r"\bTEXT\s+(?:NOT\s+NULL|PRIMARY\s+KEY|UNIQUE)", 2),
     ]
 
     @staticmethod
@@ -94,14 +100,17 @@ class Stage1DetectorFixerAgent:
                 i = end + 2
                 continue
 
-            # Literal dollar-quoted en PostgreSQL $$...$$
-            if ch == "$" and nxt == "$":
-                end = sql_text.find("$$", i + 2)
-                out.append("$$ $$")
-                if end == -1:
-                    break
-                i = end + 2
-                continue
+            # Literal dollar-quoted en PostgreSQL $$...$$ o $tag$...$tag$
+            if ch == "$":
+                m_tag = re.match(r"^\$[a-zA-Z_][a-zA-Z0-9_]*\$|^\$\$", sql_text[i:])
+                if m_tag:
+                    tag = m_tag.group(0)
+                    end = sql_text.find(tag, i + len(tag))
+                    out.append(f"{tag} {tag}")
+                    if end == -1:
+                        break
+                    i = end + len(tag)
+                    continue
 
             # Literal de texto entre comillas simples '...'
             if ch == "'":
@@ -224,7 +233,12 @@ class Stage1DetectorFixerAgent:
 
         errors: list[str] = []
         for idx, stmt in enumerate(statements, start=1):
-            if re.match(r"^\s*CREATE\s+EXTENSION\b", stmt, flags=re.IGNORECASE):
+            # Las extensiones, procedimientos almacenados, funciones, triggers y CALL se validan en el motor Docker
+            if (
+                re.match(r"^\s*CREATE\s+EXTENSION\b", stmt, flags=re.IGNORECASE)
+                or SQLConnector.is_routine_ddl(stmt)
+                or SQLConnector.is_call_statement(stmt)
+            ):
                 continue
             try:
                 parsed = sqlglot.parse(stmt, read=sg_dialect, error_level=sqlglot.ErrorLevel.RAISE)
@@ -377,12 +391,12 @@ class Stage1DetectorFixerAgent:
         prompt = f"""Corrige el siguiente script SQL para que sea 100% válido y ejecutable en **{display_engine}** (`{dialect}`).
 
 REGLAS ESTRICTAS:
-1. Conserva TODAS las tablas del dominio, sus nombres originales, sus columnas de negocio y sus relaciones (PRIMARY KEY y FOREIGN KEY).
+1. Conserva TODAS las tablas del dominio, sus columnas, relaciones (PRIMARY KEY y FOREIGN KEY), así como TODOS los procedimientos almacenados (`CREATE PROCEDURE` / `FUNCTION` / `TRIGGER`), llamadas `CALL` y consultas `SELECT` presentes en el script.
 2. Si una tabla hija referencia con FOREIGN KEY a una tabla padre que aparece después en el script, reordena las sentencias `CREATE TABLE` para que las tablas padre se creen primero.
 3. Si una llave foránea referencia una columna con tipo de dato incompatible (por ejemplo `INT` vs `INT UNSIGNED` o `VARCHAR` vs `INT`) o nombre ligeramente mal escrito respecto a la PK de la tabla padre, corrígelo para garantizar integridad referencial exacta.
-4. No incluyas comandos `CREATE DATABASE`, `DROP DATABASE` ni `USE`, ya que el script se ejecutará dentro de una base de datos sandbox dedicada.
-5. Asegúrate de que el código sea compatible tanto con el parser estático `sqlglot` (dialecto `{dialect}`) como con la ejecución real en {display_engine}.
-6. Devuelve ÚNICAMENTE el código SQL corregido, sin explicaciones adicionales fuera de comentarios SQL si fueran necesarios.
+4. Si es MySQL y hay procedimientos almacenados o triggers, envuélvelos con `DELIMITER //` antes del `CREATE` y `DELIMITER ;` al finalizar. Si es PostgreSQL, usa bloques `$$ ... $$` con `LANGUAGE plpgsql`.
+5. No incluyas comandos `CREATE DATABASE`, `DROP DATABASE` ni `USE`, ya que el script se ejecutará dentro de una base de datos sandbox dedicada.
+6. Devuelve ÚNICAMENTE el código SQL corregido, sin explicaciones fuera de comentarios SQL.
 
 REPORTE DE ERRORES DETECTADOS:
 {error_report}

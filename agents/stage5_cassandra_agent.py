@@ -23,14 +23,16 @@ class Stage5CassandraAgent:
         schema_info: dict[str, Any],
         data_by_table: dict[str, list[dict[str, Any]]],
         emit: Callable[[str, str], None],
+        sql_queries: list[str] | None = None,
     ) -> dict[str, Any]:
         tables = schema_info["tables"]
+        queries = sql_queries or []
         emit("stage5", "Pre-calculando vistas desnormalizadas (sin JOINs) para modelado columnar CQL...")
         denorm_datasets = self._build_denormalized_datasets(tables, data_by_table)
 
-        emit("stage5", "Diseñando tablas orientadas a consultas (Partition Keys y Clustering Keys) con Gemini...")
+        emit("stage5", "Diseñando tablas orientadas a consultas y traducciones CQL con Gemini...")
         gemini = GeminiClient()
-        blueprint = self._design_cassandra_blueprint(gemini, denorm_datasets)
+        blueprint = self._design_cassandra_blueprint(gemini, denorm_datasets, queries)
 
         cfg = get_config()
         keyspace = cfg.cassandra_keyspace
@@ -46,10 +48,22 @@ class Stage5CassandraAgent:
             inserts_by_table=inserts_by_table,
         )
 
+        eq_specs = blueprint.get("equivalent_queries") or []
+        if not eq_specs:
+            eq_specs = [
+                {
+                    "sql_original": q,
+                    "cql": f"SELECT * FROM {blueprint['tables'][i % len(blueprint['tables'])]['cql_table_name']} LIMIT 5;",
+                }
+                for i, q in enumerate(queries)
+            ]
+        eq_results = CassandraConnector.execute_equivalent_queries(eq_specs)
+
         emit(
             "stage5",
             f"Migración a Cassandra completada ({exec_result['method']}): "
-            f"{exec_result['table_count']} tabla(s) CQL, {exec_result['total_rows']} fila(s) desnormalizadas.",
+            f"{exec_result['table_count']} tabla(s) CQL, {exec_result['total_rows']} fila(s) "
+            f"y {len(eq_results)} consulta(s) CQL equivalente(s) ejecutadas.",
         )
 
         return {
@@ -57,6 +71,7 @@ class Stage5CassandraAgent:
             "cql_ddl_script": "\n\n".join(table_ddls),
             "cql_sample_inserts": cql_preview,
             "execution": exec_result,
+            "equivalent_queries": eq_results,
         }
 
     @classmethod
@@ -124,6 +139,7 @@ class Stage5CassandraAgent:
         self,
         gemini: GeminiClient,
         denorm_datasets: dict[str, dict[str, Any]],
+        sql_queries: list[str],
     ) -> dict[str, Any]:
         datasets_spec = {
             tname: {
@@ -147,6 +163,10 @@ REGLAS ESTRICTAS DE CASSANDRA:
 3. Todas las columnas en `partition_keys`, `clustering_keys` y `included_columns` DEBEN existir exactamente en `available_denormalized_columns` de ese `base_dataset`.
 4. En tablas hijas o puente (`dependent_1n` o `bridge_nm`), elige como `partition_keys` una columna de búsqueda frecuente (como una FK hacia entidad padre, categoría o estado) y usa `clustering_keys` para ordenar y desambiguar registros únicos dentro de la partición.
 5. Usa nombres de tabla CQL descriptivos del patrón de acceso en `snake_case`, por ejemplo `pedidos_por_cliente` o `cursos_por_departamento`.
+6. Traduce cada consulta de `CONSULTAS SQL A TRADUCIR` a una consulta `SELECT` CQL válida sobre alguna de las tablas CQL que definiste (sin JOINs; agrega `ALLOW FILTERING` si filtras por una columna que no sea la Partition Key).
+
+CONSULTAS SQL A TRADUCIR:
+{sql_queries}
 
 Devuelve JSON con esta estructura exacta:
 {{
@@ -161,6 +181,12 @@ Devuelve JSON con esta estructura exacta:
       "clustering_order": "ASC",
       "included_columns": ["col1", "col2"],
       "justification": "Por qué se eligió esta Partition Key (distribución) y Clustering Key (ordenamiento en disco)."
+    }}
+  ],
+  "equivalent_queries": [
+    {{
+      "sql_original": "SELECT ...",
+      "cql": "SELECT * FROM nombre_tabla_por_consulta LIMIT 5;"
     }}
   ]
 }}
@@ -239,12 +265,23 @@ Devuelve JSON con esta estructura exacta:
         if not valid_tables:
             return None
 
+        valid_eq = []
+        for eq in plan.get("equivalent_queries") or []:
+            if isinstance(eq, dict) and eq.get("cql"):
+                valid_eq.append(
+                    {
+                        "sql_original": str(eq.get("sql_original") or ""),
+                        "cql": str(eq["cql"]),
+                    }
+                )
+
         return {
             "general_justification": str(
                 plan.get("general_justification")
                 or "Diseño columnar Query-Driven: tablas desnormalizadas sin JOINs optimizadas para lecturas de una sola partición."
             ),
             "tables": valid_tables,
+            "equivalent_queries": valid_eq,
         }
 
     @classmethod

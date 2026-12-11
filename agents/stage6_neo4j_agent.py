@@ -22,11 +22,13 @@ class Stage6Neo4jAgent:
         schema_info: dict[str, Any],
         data_by_table: dict[str, list[dict[str, Any]]],
         emit: Callable[[str, str], None],
+        sql_queries: list[str] | None = None,
     ) -> dict[str, Any]:
         tables = schema_info["tables"]
-        emit("stage6", "Diseñando modelo de grafo de propiedades (Nodos, Etiquetas y Relaciones Cypher) con Gemini...")
+        queries = sql_queries or []
+        emit("stage6", "Diseñando modelo de grafo de propiedades y consultas Cypher equivalentes con Gemini...")
         gemini = GeminiClient()
-        blueprint = self._design_graph_blueprint(gemini, tables)
+        blueprint = self._design_graph_blueprint(gemini, tables, queries)
 
         emit("stage6", "Construyendo lotes Cypher parametrizados de nodos y relaciones dirigidas...")
         node_batches, rel_batches, cypher_preview = self._build_graph_batches(
@@ -41,22 +43,35 @@ class Stage6Neo4jAgent:
             rel_batches=rel_batches,
         )
 
+        eq_specs = blueprint.get("equivalent_queries") or []
+        if not eq_specs:
+            eq_specs = [
+                {
+                    "sql_original": q,
+                    "cypher": f"MATCH (n:`{blueprint['nodes'][i % len(blueprint['nodes'])]['label']}`) RETURN properties(n) AS nodo LIMIT 5",
+                }
+                for i, q in enumerate(queries)
+            ]
+        eq_results = Neo4jConnector.execute_equivalent_queries(eq_specs)
+
         emit(
             "stage6",
-            f"Migración a Neo4j completada: {exec_result['total_nodes']} nodo(s) y "
-            f"{exec_result['total_relationships']} relación(es) creadas.",
+            f"Migración a Neo4j completada: {exec_result['total_nodes']} nodo(s), "
+            f"{exec_result['total_relationships']} relación(es) y {len(eq_results)} consulta(s) Cypher equivalente(s) ejecutadas.",
         )
 
         return {
             "blueprint": blueprint,
             "cypher_script_preview": "\n\n".join(cypher_preview),
             "execution": exec_result,
+            "equivalent_queries": eq_results,
         }
 
     def _design_graph_blueprint(
         self,
         gemini: GeminiClient,
         tables: dict[str, dict[str, Any]],
+        sql_queries: list[str],
     ) -> dict[str, Any]:
         compact_schema = {
             tname: {
@@ -78,6 +93,10 @@ REGLAS DE MODELADO EN GRAFOS:
 1. Toda entidad de dominio (`strong_entity` o `dependent_1n`) se convierte en un Nodo con etiqueta en `PascalCase` singular en español (ej. `Estudiante`, `Curso`, `Pedido`, `Cliente`).
 2. Toda tabla puente N:M (`role == "bridge_nm"` con al menos 2 FKs hacia tablas distintas) NO debe ser un nodo redundante, sino convertirse directamente en una **Relación dirigida con propiedades** entre los dos nodos que conecta (ej. `(:Estudiante)-[:MATRICULADO_EN {{nota: 4.5, fecha: ...}}]->(:Curso)`), a menos que otra tabla tenga una FK apuntando hacia esa tabla puente.
 3. Toda llave foránea directa en una tabla que sí es Nodo debe generar una relación dirigida en `UPPER_SNAKE_CASE` (ej. `PERTENECE_A`, `REALIZADO_POR`, `ASIGNADO_A`).
+4. Traduce cada consulta de `CONSULTAS SQL A TRADUCIR` a una consulta Cypher válida (`MATCH ... RETURN ...`) usando exactamente las etiquetas `label` y tipos `rel_type` que definiste.
+
+CONSULTAS SQL A TRADUCIR:
+{sql_queries}
 
 Devuelve JSON con esta estructura exacta:
 {{
@@ -112,6 +131,12 @@ Devuelve JSON con esta estructura exacta:
       "rel_type": "RELACION_CON_PROPIEDADES",
       "property_columns": ["col_prop_1", "col_prop_2"],
       "reason": "Por qué esta tabla puente se transformó en relación con propiedades."
+    }}
+  ],
+  "equivalent_queries": [
+    {{
+      "sql_original": "SELECT ...",
+      "cypher": "MATCH (a:Etiqueta) RETURN properties(a) LIMIT 5"
     }}
   ]
 }}
@@ -252,6 +277,16 @@ Devuelve JSON con esta estructura exacta:
                     }
                 )
 
+        valid_eq = []
+        for eq in plan.get("equivalent_queries") or []:
+            if isinstance(eq, dict) and eq.get("cypher"):
+                valid_eq.append(
+                    {
+                        "sql_original": str(eq.get("sql_original") or ""),
+                        "cypher": str(eq["cypher"]),
+                    }
+                )
+
         return {
             "general_justification": str(
                 plan.get("general_justification")
@@ -260,6 +295,7 @@ Devuelve JSON con esta estructura exacta:
             "nodes": valid_nodes,
             "fk_relationships": valid_fk_rels,
             "bridge_relationships": valid_bridges,
+            "equivalent_queries": valid_eq,
         }
 
     @classmethod

@@ -170,3 +170,79 @@ class CassandraConnector:
                 "total_rows": total_rows,
                 "tables": tables_summary,
             }
+
+    @classmethod
+    def execute_equivalent_queries(cls, queries_spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Ejecuta sentencias SELECT CQL equivalentes sobre Cassandra y retorna filas reales."""
+        cfg = get_config()
+        ks = cfg.cassandra_keyspace
+        results: list[dict[str, Any]] = []
+
+        try:
+            cluster, session = cls._open_driver_session()
+            try:
+                session.set_keyspace(ks)
+                for item in queries_spec:
+                    cql_q = str(item.get("cql") or "").strip().rstrip(";")
+                    try:
+                        rs = session.execute(cql_q)
+                        cols = rs.column_names
+                        rows = [{col: normalize_value(getattr(r, col)) for col in cols} for r in rs]
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cql_query": cql_q + ";",
+                                "results": rows[:15],
+                                "error": None,
+                            }
+                        )
+                    except Exception as q_exc:
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cql_query": cql_q + ";",
+                                "results": [],
+                                "error": str(q_exc),
+                            }
+                        )
+                return results
+            finally:
+                cluster.shutdown()
+        except Exception:
+            for item in queries_spec:
+                cql_q = str(item.get("cql") or "").strip().rstrip(";") + ";"
+                try:
+                    proc = subprocess.run(
+                        ["docker", "exec", cfg.cassandra_container, "cqlsh", "-k", ks, "-e", cql_q],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if proc.returncode == 0:
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cql_query": cql_q,
+                                "results": proc.stdout.strip(),
+                                "error": None,
+                            }
+                        )
+                    else:
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cql_query": cql_q,
+                                "results": [],
+                                "error": proc.stderr.strip(),
+                            }
+                        )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "sql_original": str(item.get("sql_original") or ""),
+                            "cql_query": cql_q,
+                            "results": [],
+                            "error": str(exc),
+                        }
+                    )
+            return results

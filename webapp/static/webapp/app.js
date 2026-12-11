@@ -312,6 +312,14 @@ function renderStage2And3(s2, s3) {
   const schema = s2.schema;
   const container = document.getElementById("pane-relational-content");
 
+  const routines = schema.routines || [];
+  const routinesHtml = routines.length
+    ? `<div class="justification-box" style="margin-bottom:0.9rem;">
+         <strong>Procedimientos / Funciones Almacenadas en <code>information_schema.routines</code> (${routines.length}):</strong>
+         ${routines.map((r) => `<span class="badge badge-mysql" style="margin-left:0.4rem;">${escapeHtml(r.type)}: ${escapeHtml(r.name)}</span>`).join("")}
+       </div>`
+    : "";
+
   const tablesHtml = Object.values(schema.tables || {})
     .map((t) => {
       const cols = t.columns
@@ -347,6 +355,22 @@ function renderStage2And3(s2, s3) {
       )
       .join("");
 
+    const sqlQueriesHtml = (s3.sql_query_results || [])
+      .map(
+        (qr) => `<div class="card" style="background:var(--bg-card-alt); margin-top:0.75rem; padding:0.85rem;">
+          <div style="font-size:0.82rem;">
+            <span class="badge ${qr.kind === "procedure_call" ? "badge-mysql" : "badge-pg"}">${qr.kind === "procedure_call" ? "CALL PROCEDIMIENTO" : "CONSULTA SQL"}</span>
+            <code style="margin-left:0.4rem;">${escapeHtml(qr.query)}</code>
+          </div>
+          ${
+            qr.error
+              ? `<div class="alert-error" style="margin-top:0.5rem;">${escapeHtml(qr.error)}</div>`
+              : `<pre class="code-view" style="max-height:160px;">${escapeHtml(JSON.stringify(qr.rows, null, 2))}</pre>`
+          }
+        </div>`
+      )
+      .join("");
+
     popHtml = `
       <div class="justification-box">
         <strong>Orden Topológico Aplicado:</strong> <code>${escapeHtml((s3.topological_order || []).join(" → "))}</code>
@@ -356,11 +380,13 @@ function renderStage2And3(s2, s3) {
         <thead><tr><th>Tabla</th><th>Solicitados</th><th>Insertados Reales</th><th>Muestra Persistida en SQL</th></tr></thead>
         <tbody>${repRows}</tbody>
       </table>
+      ${sqlQueriesHtml ? `<h4 style="margin:1.2rem 0 0.4rem;">Resultados de Procedimientos (<code>CALL</code>) y Consultas en Motor SQL</h4>${sqlQueriesHtml}` : ""}
     `;
   }
 
   container.innerHTML = `
-    <h4 style="margin:0 0 0.6rem;">Catálogo Verificado desde <code>information_schema</code> (${schema.table_count} tablas, ${(schema.relationships || []).length} FKs)</h4>
+    <h4 style="margin:0 0 0.6rem;">Catálogo Verificado desde <code>information_schema</code> (${schema.table_count} tablas, ${(schema.relationships || []).length} FKs, ${routines.length} rutinas)</h4>
+    ${routinesHtml}
     <div class="metrics-row" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">${tablesHtml}</div>
     <h4 style="margin:1.2rem 0 0.6rem;">Verificación de Poblado Sintético e Integridad Referencial</h4>
     ${popHtml}
@@ -394,6 +420,16 @@ function renderStage4(s4) {
     })
     .join("");
 
+  const eqMongoHtml = (s4.equivalent_queries || [])
+    .map(
+      (q) => `<div class="card" style="background:var(--bg-card-alt); margin-top:0.75rem; padding:0.85rem;">
+        <div style="font-size:0.81rem; color:#94a3b8;">SQL Original: <code>${escapeHtml(q.sql_original)}</code></div>
+        <div style="font-size:0.83rem; color:#38bdf8; margin-top:0.25rem;">Mongo Pipeline: <code>${escapeHtml(q.mongo_query)}</code></div>
+        ${q.error ? `<div class="alert-error" style="margin-top:0.5rem;">${escapeHtml(q.error)}</div>` : `<pre class="code-view" style="max-height:170px;">${escapeHtml(JSON.stringify(q.results, null, 2))}</pre>`}
+      </div>`
+    )
+    .join("");
+
   container.innerHTML = `
     <div class="justification-box">
       <strong>Justificación Arquitectónica MongoDB (Embebido vs. Referencia):</strong><br>
@@ -405,6 +441,7 @@ function renderStage4(s4) {
       <div class="metric-card"><div class="metric-label">Documentos Insertados</div><div class="metric-value">${ex.total_documents}</div></div>
     </div>
     ${collsHtml}
+    ${eqMongoHtml ? `<h4 style="margin:1.2rem 0 0.4rem;">Consultas Equivalentes Ejecutadas en MongoDB</h4>${eqMongoHtml}` : ""}
   `;
 }
 
@@ -431,6 +468,16 @@ function renderStage5(s5) {
     samplesObj[k] = v.sample_rows;
   }
 
+  const eqCassHtml = (s5.equivalent_queries || [])
+    .map(
+      (q) => `<div class="card" style="background:var(--bg-card-alt); margin-top:0.75rem; padding:0.85rem;">
+        <div style="font-size:0.81rem; color:#94a3b8;">SQL Original: <code>${escapeHtml(q.sql_original)}</code></div>
+        <div style="font-size:0.83rem; color:#fbbf24; margin-top:0.25rem;">Consulta CQL: <code>${escapeHtml(q.cql_query)}</code></div>
+        ${q.error ? `<div class="alert-error" style="margin-top:0.5rem;">${escapeHtml(q.error)}</div>` : `<pre class="code-view" style="max-height:170px;">${escapeHtml(typeof q.results === "string" ? q.results : JSON.stringify(q.results, null, 2))}</pre>`}
+      </div>`
+    )
+    .join("");
+
   container.innerHTML = `
     <div class="justification-box">
       <strong>Justificación Query-Driven en Apache Cassandra (Sin JOINs ni FKs):</strong><br>
@@ -456,6 +503,7 @@ function renderStage5(s5) {
         <pre class="code-view">${escapeHtml(JSON.stringify(samplesObj, null, 2))}</pre>
       </div>
     </div>
+    ${eqCassHtml ? `<h4 style="margin:1.2rem 0 0.4rem;">Consultas Equivalentes CQL Ejecutadas en Cassandra</h4>${eqCassHtml}` : ""}
   `;
 }
 
@@ -527,6 +575,20 @@ function renderStage6(s6) {
         )}</pre>
       </div>
     </div>
+    ${
+      (s6.equivalent_queries || []).length
+        ? `<h4 style="margin:1.2rem 0 0.4rem;">Consultas Equivalentes Cypher Ejecutadas en Neo4j</h4>` +
+          (s6.equivalent_queries || [])
+            .map(
+              (q) => `<div class="card" style="background:var(--bg-card-alt); margin-top:0.75rem; padding:0.85rem;">
+                <div style="font-size:0.81rem; color:#94a3b8;">SQL Original: <code>${escapeHtml(q.sql_original)}</code></div>
+                <div style="font-size:0.83rem; color:#a7f3d0; margin-top:0.25rem;">Consulta Cypher: <code>${escapeHtml(q.cypher_query)}</code></div>
+                ${q.error ? `<div class="alert-error" style="margin-top:0.5rem;">${escapeHtml(q.error)}</div>` : `<pre class="code-view" style="max-height:170px;">${escapeHtml(JSON.stringify(q.results, null, 2))}</pre>`}
+              </div>`
+            )
+            .join("")
+        : ""
+    }
   `;
 }
 

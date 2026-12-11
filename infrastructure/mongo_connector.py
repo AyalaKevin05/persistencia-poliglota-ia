@@ -1,4 +1,5 @@
 """Conector para MongoDB (`pymongo`) en Docker."""
+import json
 from typing import Any
 from pymongo import MongoClient
 
@@ -62,5 +63,43 @@ class MongoConnector:
                 "total_documents": total_docs,
                 "collections": summary,
             }
+        finally:
+            client.close()
+
+    @classmethod
+    def execute_equivalent_queries(cls, queries_spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Ejecuta pipelines de agregación equivalentes en MongoDB y retorna resultados reales."""
+        cfg = get_config()
+        client = cls._get_client()
+        results: list[dict[str, Any]] = []
+        try:
+            db = client[cfg.mongo_db]
+            for item in queries_spec:
+                col_name = str(item.get("collection") or "")
+                pipeline = item.get("pipeline") if isinstance(item.get("pipeline"), list) else [{"$limit": 5}]
+                cmd_str = f"db.{col_name}.aggregate({json.dumps(pipeline, ensure_ascii=False)})"
+                try:
+                    docs = list(db[col_name].aggregate(pipeline))
+                    for d in docs:
+                        if isinstance(d, dict):
+                            d.pop("_id", None)
+                    results.append(
+                        {
+                            "sql_original": str(item.get("sql_original") or ""),
+                            "mongo_query": cmd_str,
+                            "results": normalize_value(docs[:15]),
+                            "error": None,
+                        }
+                    )
+                except Exception as exc:
+                    results.append(
+                        {
+                            "sql_original": str(item.get("sql_original") or ""),
+                            "mongo_query": cmd_str,
+                            "results": [],
+                            "error": str(exc),
+                        }
+                    )
+            return results
         finally:
             client.close()

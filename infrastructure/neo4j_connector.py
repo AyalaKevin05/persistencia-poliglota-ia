@@ -158,3 +158,35 @@ class Neo4jConnector:
             }
         finally:
             driver.close()
+
+    @classmethod
+    def execute_equivalent_queries(cls, queries_spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Ejecuta consultas Cypher equivalentes contra Neo4j y devuelve los registros reales."""
+        driver = cls._get_driver()
+        results: list[dict[str, Any]] = []
+        try:
+            with driver.session() as session:
+                for item in queries_spec:
+                    cypher_q = str(item.get("cypher") or "").strip().rstrip(";")
+                    try:
+                        recs = [normalize_value(r.data()) for r in session.run(cypher_q)]
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cypher_query": cypher_q,
+                                "results": recs[:15],
+                                "error": None,
+                            }
+                        )
+                    except Exception as exc:
+                        results.append(
+                            {
+                                "sql_original": str(item.get("sql_original") or ""),
+                                "cypher_query": cypher_q,
+                                "results": [],
+                                "error": str(exc),
+                            }
+                        )
+            return results
+        finally:
+            driver.close()

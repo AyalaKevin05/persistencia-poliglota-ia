@@ -2,10 +2,12 @@
 
 Soporta:
 1. Ping de salud de contenedores Docker.
-2. Separación segura de sentencias SQL y neutralización de comandos fuera de sandbox (CREATE DATABASE / USE).
+2. Separación segura de sentencias SQL soportando procedimientos almacenados (`DELIMITER //` en MySQL
+   y bloques dollar-quoted `$$...$$` / `$tag$...$tag$` en PostgreSQL) y neutralización de `CREATE DATABASE` / `USE`.
 3. Validación real dentro de una transacción con ROLLBACK (Etapa 1).
-4. Materialización limpia del DDL e inspección directa de `information_schema` (Etapa 2).
-5. Inserción parametrizada con integridad referencial y lectura de registros reales (Etapa 3).
+4. Materialización limpia de DDL + Procedimientos/Funciones/Triggers e inspección de `information_schema`
+   incluyendo `information_schema.routines` (Etapa 2).
+5. Inserción parametrizada con integridad referencial, ejecución de `CALL` / `SELECT` y lectura real (Etapa 3).
 """
 import re
 from typing import Any
@@ -67,13 +69,89 @@ class SQLConnector:
             return False, str(exc)
 
     @staticmethod
-    def split_statements(sql_text: str) -> tuple[list[str], list[str]]:
-        """Divide un script SQL en sentencias individuales respetando comillas y comentarios.
+    def is_routine_ddl(stmt: str) -> bool:
+        return bool(
+            re.match(
+                r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:PROCEDURE|FUNCTION|TRIGGER)\b",
+                stmt,
+                flags=re.IGNORECASE,
+            )
+        )
 
-        Además neutraliza comandos de cambio/creación de base de datos (`CREATE DATABASE`,
-        `DROP DATABASE`, `USE ...`, `\\c ...`) para que todo corra dentro del sandbox Docker.
-        Devuelve `(executable_statements, skipped_sandbox_notices)`.
+    @staticmethod
+    def is_call_statement(stmt: str) -> bool:
+        return bool(re.match(r"^\s*(?:CALL|DO)\b", stmt, flags=re.IGNORECASE))
+
+    @staticmethod
+    def is_select_query(stmt: str) -> bool:
+        return bool(re.match(r"^\s*(?:SELECT|WITH|SHOW)\b", stmt, flags=re.IGNORECASE))
+
+    @classmethod
+    def split_statements(cls, sql_text: str) -> tuple[list[str], list[str]]:
+        """Divide un script SQL respetando comillas, comentarios, `DELIMITER //` (MySQL) y `$tag$...$tag$` (PG).
+
+        Además neutraliza comandos fuera de sandbox (`CREATE DATABASE`, `DROP DATABASE`, `USE ...`, `\\c ...`).
         """
+        # Si el script usa directivas DELIMITER personalizadas (típico de procedimientos en MySQL)
+        if re.search(r"^\s*DELIMITER\s+\S+", sql_text, flags=re.IGNORECASE | re.MULTILINE):
+            raw_stmts: list[str] = []
+            delimiter = ";"
+            buffer: list[str] = []
+            for line in sql_text.splitlines():
+                m_del = re.match(r"^\s*DELIMITER\s+(\S+)\s*$", line, flags=re.IGNORECASE)
+                if m_del:
+                    delimiter = m_del.group(1)
+                    continue
+                stripped_line = line.strip()
+                if not buffer and (
+                    not stripped_line or stripped_line.startswith("--") or stripped_line.startswith("#")
+                ):
+                    continue
+                buffer.append(line)
+                joined = "\n".join(buffer).rstrip()
+                if delimiter == ";":
+                    if joined.endswith(";"):
+                        sub_stmts, sub_skip = cls._split_standard_and_dollar(joined)
+                        raw_stmts.extend(sub_stmts)
+                        buffer = []
+                else:
+                    if joined.endswith(delimiter):
+                        stmt_body = joined[: -len(delimiter)].strip()
+                        if stmt_body:
+                            raw_stmts.append(stmt_body)
+                        buffer = []
+            rem = "\n".join(buffer).strip()
+            if rem:
+                if delimiter != ";" and rem.endswith(delimiter):
+                    rem = rem[: -len(delimiter)].strip()
+                if rem:
+                    raw_stmts.append(rem)
+            return cls._filter_sandbox_statements(raw_stmts)
+
+        raw_stmts, pre_skipped = cls._split_standard_and_dollar(sql_text)
+        filtered, post_skipped = cls._filter_sandbox_statements(raw_stmts)
+        return filtered, pre_skipped + post_skipped
+
+    @staticmethod
+    def _filter_sandbox_statements(raw_stmts: list[str]) -> tuple[list[str], list[str]]:
+        statements: list[str] = []
+        skipped: list[str] = []
+        for stmt in raw_stmts:
+            s = stmt.strip()
+            if not s:
+                continue
+            if re.match(
+                r"^\s*(CREATE\s+(?:OR\s+REPLACE\s+)?DATABASE|CREATE\s+SCHEMA\s+(?!PUBLIC\b)|DROP\s+DATABASE|USE\s+\S+)",
+                s,
+                flags=re.IGNORECASE,
+            ):
+                skipped.append(f"Redirigido al sandbox activo (omitido `{s[:60]}`)")
+            else:
+                statements.append(s)
+        return statements, skipped
+
+    @staticmethod
+    def _split_standard_and_dollar(sql_text: str) -> tuple[list[str], list[str]]:
         statements: list[str] = []
         skipped: list[str] = []
         buf: list[str] = []
@@ -85,6 +163,7 @@ class SQLConnector:
         in_backtick = False
         in_line_comment = False
         in_block_comment = False
+        dollar_tag: str | None = None
 
         while i < n:
             ch = sql_text[i]
@@ -105,8 +184,18 @@ class SQLConnector:
                     i += 1
                 continue
 
+            # Si estamos dentro de un bloque dollar-quoted ($tag$ ... $tag$) en PostgreSQL
+            if dollar_tag is not None:
+                if sql_text.startswith(dollar_tag, i):
+                    buf.append(dollar_tag)
+                    i += len(dollar_tag)
+                    dollar_tag = None
+                else:
+                    buf.append(ch)
+                    i += 1
+                continue
+
             if not (in_single or in_double or in_backtick):
-                # Meta-comando psql `\c dbname` en línea independiente
                 if ch == "\\" and nxt in ("c", "C") and (i == 0 or sql_text[i - 1] == "\n"):
                     end_line = sql_text.find("\n", i)
                     cmd_line = sql_text[i:] if end_line == -1 else sql_text[i:end_line]
@@ -126,6 +215,16 @@ class SQLConnector:
                     in_block_comment = True
                     i += 2
                     continue
+
+                # Detectar apertura de bloque dollar-quoted ($$ o $body$)
+                if ch == "$":
+                    m_tag = re.match(r"^\$[a-zA-Z_][a-zA-Z0-9_]*\$|^\$\$", sql_text[i:])
+                    if m_tag:
+                        tag = m_tag.group(0)
+                        dollar_tag = tag
+                        buf.append(tag)
+                        i += len(tag)
+                        continue
 
             if ch == "'" and not (in_double or in_backtick):
                 if in_single and nxt == "'":
@@ -157,14 +256,7 @@ class SQLConnector:
                 stmt = "".join(buf).strip()
                 buf.clear()
                 if stmt:
-                    if re.match(
-                        r"^\s*(CREATE\s+(?:OR\s+REPLACE\s+)?DATABASE|CREATE\s+SCHEMA\s+(?!PUBLIC\b)|DROP\s+DATABASE|USE\s+\S+)",
-                        stmt,
-                        flags=re.IGNORECASE,
-                    ):
-                        skipped.append(f"Redirigido al sandbox activo (omitido `{stmt[:60]}...`)")
-                    else:
-                        statements.append(stmt)
+                    statements.append(stmt)
                 i += 1
                 continue
 
@@ -173,20 +265,14 @@ class SQLConnector:
 
         tail = "".join(buf).strip()
         if tail:
-            if re.match(
-                r"^\s*(CREATE\s+(?:OR\s+REPLACE\s+)?DATABASE|DROP\s+DATABASE|USE\s+\S+)",
-                tail,
-                flags=re.IGNORECASE,
-            ):
-                skipped.append(f"Redirigido al sandbox activo (omitido `{tail[:60]}`)")
-            else:
-                statements.append(tail)
+            statements.append(tail)
 
         return statements, skipped
 
     @classmethod
     def _clean_sandbox_schema(cls, dialect: str, conn) -> None:
-        """Limpia todas las tablas previas del sandbox para garantizar ejecución aislada y reproducible."""
+        """Limpia todas las tablas, vistas y rutinas previas del sandbox."""
+        cfg = get_config()
         with conn.cursor() as cur:
             if dialect == "postgresql":
                 cur.execute("DROP SCHEMA IF EXISTS public CASCADE")
@@ -195,27 +281,40 @@ class SQLConnector:
             else:
                 cur.execute("SET FOREIGN_KEY_CHECKS = 0")
                 cur.execute("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'")
-                rows = cur.fetchall()
-                for row in rows:
+                for row in cur.fetchall():
                     tname = list(row.values())[0]
                     cur.execute(f"DROP TABLE IF EXISTS `{tname}`")
                 cur.execute("SHOW FULL TABLES WHERE Table_type = 'VIEW'")
-                views = cur.fetchall()
-                for row in views:
+                for row in cur.fetchall():
                     vname = list(row.values())[0]
                     cur.execute(f"DROP VIEW IF EXISTS `{vname}`")
+                cur.execute(
+                    "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = %s",
+                    (cfg.mysql_db,),
+                )
+                for r in cur.fetchall():
+                    rtype = r["ROUTINE_TYPE"].upper()
+                    rname = r["ROUTINE_NAME"]
+                    if rtype in ("PROCEDURE", "FUNCTION"):
+                        cur.execute(f"DROP {rtype} IF EXISTS `{rname}`")
                 cur.execute("SET FOREIGN_KEY_CHECKS = 1")
         conn.commit()
 
+    @staticmethod
+    def _drain_cursor_results(cur) -> None:
+        """Consume resultados intermedios de SELECT o CALL para evitar cursores pendientes en MySQL/PG."""
+        try:
+            if getattr(cur, "description", None):
+                cur.fetchall()
+            while hasattr(cur, "nextset") and cur.nextset():
+                if getattr(cur, "description", None):
+                    cur.fetchall()
+        except Exception:
+            pass
+
     @classmethod
     def validate_with_rollback(cls, dialect: str, sql_text: str) -> dict[str, Any]:
-        """Ejecuta el script real contra el contenedor Docker dentro de una transacción con ROLLBACK.
-
-        - En PostgreSQL: DDL y DML son 100% transaccionales; `conn.rollback()` revierte todo.
-        - En MySQL: se ejecuta con `autocommit=False`, se aplica `conn.rollback()` explícito y,
-          dado que InnoDB hace commit implícito en `CREATE TABLE`, se limpian las tablas temporales
-          creadas durante el dry-run para dejar el sandbox intacto antes de la Etapa 2.
-        """
+        """Ejecuta tablas, procedimientos almacenados, CALL y SELECT contra Docker con ROLLBACK."""
         statements, skipped = cls.split_statements(sql_text)
         if not statements:
             return {
@@ -228,15 +327,14 @@ class SQLConnector:
 
         conn = cls._open_connection(dialect, autocommit=False)
         try:
-            # Limpiar residuos previos en el sandbox antes de iniciar la validación transaccional
             cls._clean_sandbox_schema(dialect, conn)
-
             executed = 0
             try:
                 with conn.cursor() as cur:
                     for idx, stmt in enumerate(statements, start=1):
                         try:
                             cur.execute(stmt)
+                            cls._drain_cursor_results(cur)
                             executed += 1
                         except Exception as stmt_exc:
                             conn.rollback()
@@ -248,7 +346,6 @@ class SQLConnector:
                                 "error": str(stmt_exc),
                                 "skipped_notices": skipped,
                             }
-                # Validación exitosa: revertimos obligatoriamente con ROLLBACK (requisito Etapa 1)
                 conn.rollback()
                 return {
                     "valid": True,
@@ -258,7 +355,6 @@ class SQLConnector:
                     "skipped_notices": skipped,
                 }
             finally:
-                # En MySQL, limpiar cualquier objeto DDL persistido por implicit commit tras el ROLLBACK
                 if dialect == "mysql":
                     try:
                         cls._clean_sandbox_schema(dialect, conn)
@@ -269,26 +365,37 @@ class SQLConnector:
 
     @classmethod
     def materialize_ddl(cls, dialect: str, sql_text: str) -> dict[str, Any]:
-        """Limpia el sandbox y aplica definitivamente (COMMIT) las sentencias DDL del script corregido."""
+        """Materializa DDL + Procedimientos/Funciones/Triggers y separa CALL y SELECT para la Etapa 3."""
         statements, skipped = cls.split_statements(sql_text)
         conn = cls._open_connection(dialect, autocommit=False)
         ddl_executed = 0
         dml_ignored = 0
+        deferred_calls: list[str] = []
+        deferred_queries: list[str] = []
         try:
             cls._clean_sandbox_schema(dialect, conn)
             with conn.cursor() as cur:
                 for stmt in statements:
-                    # En Etapa 2 materializamos la estructura (DDL). Si el script traía INSERTs viejos,
-                    # los omitimos aquí porque la Etapa 3 debe poblar la cantidad EXACTA solicitada por el usuario.
-                    if re.match(r"^\s*(INSERT|UPDATE|DELETE)\b", stmt, flags=re.IGNORECASE):
+                    if cls.is_call_statement(stmt):
+                        deferred_calls.append(stmt)
+                        continue
+                    if cls.is_select_query(stmt):
+                        deferred_queries.append(stmt)
+                        continue
+                    if not cls.is_routine_ddl(stmt) and re.match(
+                        r"^\s*(INSERT|UPDATE|DELETE)\b", stmt, flags=re.IGNORECASE
+                    ):
                         dml_ignored += 1
                         continue
                     cur.execute(stmt)
+                    cls._drain_cursor_results(cur)
                     ddl_executed += 1
             conn.commit()
             return {
                 "ddl_executed": ddl_executed,
                 "embedded_dml_omitted": dml_ignored,
+                "deferred_calls": deferred_calls,
+                "deferred_queries": deferred_queries,
                 "skipped_notices": skipped,
             }
         except Exception:
@@ -298,8 +405,89 @@ class SQLConnector:
             conn.close()
 
     @classmethod
+    def execute_PostPopulation_Statements(
+        cls,
+        dialect: str,
+        call_statements: list[str],
+        select_queries: list[str],
+        table_names: list[str],
+    ) -> list[dict[str, Any]]:
+        """Ejecuta los `CALL` (procedimientos almacenados) y `SELECT` del script tras el poblado sintético.
+
+        Si el script no incluía consultas `SELECT`, genera consultas representativas `SELECT * FROM <tabla> LIMIT 5`.
+        """
+        results: list[dict[str, Any]] = []
+        conn = cls._open_connection(dialect, autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                # 1. Ejecutar llamadas a procedimientos almacenados (pueden hacer UPDATE/INSERT reales)
+                for call_stmt in call_statements:
+                    try:
+                        cur.execute(call_stmt)
+                        rows = []
+                        if getattr(cur, "description", None):
+                            rows = normalize_rows(list(cur.fetchall()))
+                        cls._drain_cursor_results(cur)
+                        conn.commit()
+                        results.append(
+                            {
+                                "query": call_stmt,
+                                "kind": "procedure_call",
+                                "rows": rows
+                                or [{"resultado": "Procedimiento almacenado ejecutado y confirmado (COMMIT)."}],
+                                "error": None,
+                            }
+                        )
+                    except Exception as exc:
+                        conn.rollback()
+                        results.append(
+                            {
+                                "query": call_stmt,
+                                "kind": "procedure_call",
+                                "rows": [],
+                                "error": str(exc),
+                            }
+                        )
+
+                # 2. Ejecutar consultas SELECT del usuario (o consultas por defecto si no había en el script)
+                effective_selects = list(select_queries)
+                if not effective_selects:
+                    effective_selects = [
+                        f"SELECT * FROM {cls.quote_ident(dialect, t)} LIMIT 5"
+                        for t in table_names[:4]
+                    ]
+
+                for sel in effective_selects:
+                    try:
+                        cur.execute(sel)
+                        rows = normalize_rows(list(cur.fetchall())) if getattr(cur, "description", None) else []
+                        cls._drain_cursor_results(cur)
+                        conn.commit()
+                        results.append(
+                            {
+                                "query": sel,
+                                "kind": "select_query",
+                                "rows": rows,
+                                "error": None,
+                            }
+                        )
+                    except Exception as exc:
+                        conn.rollback()
+                        results.append(
+                            {
+                                "query": sel,
+                                "kind": "select_query",
+                                "rows": [],
+                                "error": str(exc),
+                            }
+                        )
+            return results
+        finally:
+            conn.close()
+
+    @classmethod
     def inspect_information_schema(cls, dialect: str) -> dict[str, Any]:
-        """Consulta directamente `information_schema` en el motor real para extraer tablas, columnas, PKs y FKs."""
+        """Consulta `information_schema` para extraer tablas, columnas, PKs, FKs, CHECKs y rutinas."""
         cfg = get_config()
         conn = cls._open_connection(dialect, autocommit=True)
         try:
@@ -387,7 +575,6 @@ class SQLConnector:
                     )
                     fks_raw = cur.fetchall()
 
-                    # Extraer valores de tipos ENUM definidos con CREATE TYPE ... AS ENUM en PostgreSQL
                     cur.execute(
                         """
                         SELECT t.typname AS enum_name, e.enumlabel AS enum_value
@@ -420,6 +607,20 @@ class SQLConnector:
                         (schema_filter,),
                     )
                     checks_raw = cur.fetchall()
+
+                    cur.execute(
+                        """
+                        SELECT routine_name, routine_type
+                        FROM information_schema.routines
+                        WHERE specific_schema = %s
+                        ORDER BY routine_name
+                        """,
+                        (schema_filter,),
+                    )
+                    routines_raw = [
+                        {"name": r["routine_name"], "type": r["routine_type"]}
+                        for r in cur.fetchall()
+                    ]
 
                 else:
                     pg_enums_map = {}
@@ -515,6 +716,20 @@ class SQLConnector:
                     except Exception:
                         checks_raw = []
 
+                    cur.execute(
+                        """
+                        SELECT ROUTINE_NAME AS routine_name, ROUTINE_TYPE AS routine_type
+                        FROM information_schema.ROUTINES
+                        WHERE ROUTINE_SCHEMA = %s
+                        ORDER BY ROUTINE_NAME
+                        """,
+                        (db_name,),
+                    )
+                    routines_raw = [
+                        {"name": r["routine_name"], "type": r["routine_type"]}
+                        for r in cur.fetchall()
+                    ]
+
             tables: dict[str, dict[str, Any]] = {
                 tname: {
                     "table_name": tname,
@@ -527,7 +742,6 @@ class SQLConnector:
                 for tname in table_names
             }
 
-            # Agrupar restricciones PRIMARY KEY y UNIQUE por nombre para distinguir simples vs compuestas
             constraints_grouped: dict[tuple[str, str, str], list[str]] = {}
             for row in pk_unique_raw:
                 tname = row["table_name"]
@@ -543,7 +757,6 @@ class SQLConnector:
                     if len(col_list) == 1 and col_list[0] not in tables[tname]["unique_columns"]:
                         tables[tname]["unique_columns"].append(col_list[0])
                 elif ctype == "UNIQUE":
-                    # Solo marcar unicidad individual si la restricción UNIQUE aplica a 1 sola columna
                     if len(col_list) == 1 and col_list[0] not in tables[tname]["unique_columns"]:
                         tables[tname]["unique_columns"].append(col_list[0])
 
@@ -614,6 +827,7 @@ class SQLConnector:
                 "table_count": len(tables),
                 "tables": tables,
                 "relationships": all_fks,
+                "routines": routines_raw,
             }
         finally:
             conn.close()
