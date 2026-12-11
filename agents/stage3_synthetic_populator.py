@@ -212,6 +212,12 @@ REGLAS ESTRICTAS:
                 ]
                 fk_pools[src_col] = pool
 
+        # Identificar columnas FK auto-referenciadas (ej. empleados.id_jefe -> empleados.id_empleado)
+        self_ref_cols = [
+            (fk["source_column"], fk["target_column"])
+            for fk in tmeta["foreign_keys"]
+            if fk["target_table"] == tname
+        ]
         # Si la PK es compuesta sobre múltiples FKs (típico en tablas puente N:M), precalcular tuplas únicas válidas
         pk_cols = tmeta["primary_keys"]
         composite_fk_tuples: list[tuple[Any, ...]] = []
@@ -286,6 +292,10 @@ REGLAS ESTRICTAS:
                 try:
                     SQLConnector.insert_single_row(dialect, tname, prepared)
                     inserted_count += 1
+                    if self_ref_cols and inserted_count == 1:
+                        first_rows = SQLConnector.fetch_table_rows(dialect, tname)
+                        for s_col, t_col in self_ref_cols:
+                            fk_pools[s_col] = [r[t_col] for r in first_rows if t_col in r and r[t_col] is not None]
                     for ucol, uset in used_unique_vals.items():
                         if ucol in prepared and prepared[ucol] is not None:
                             uset.add(prepared[ucol])
@@ -454,9 +464,9 @@ REGLAS OBLIGATORIAS:
                 import json as _json
                 val = _json.dumps(val, ensure_ascii=False)
 
-            # 3. Validar ENUM explícito en MySQL (`enum('A','B')`)
+            # 3. Validar ENUM explícito (`enum('A','B')` en MySQL o CREATE TYPE AS ENUM en PostgreSQL)
             raw_type = col["raw_type"]
-            if raw_type.startswith("enum("):
+            if raw_type.lower().startswith("enum("):
                 opts = re.findall(r"'([^']*)'", raw_type)
                 if opts and str(val) not in opts:
                     val = opts[(seq_num - 1) % len(opts)]

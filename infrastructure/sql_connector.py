@@ -366,15 +366,19 @@ class SQLConnector:
                             tc.constraint_name,
                             kcu.table_name AS source_table,
                             kcu.column_name AS source_column,
-                            ccu.table_name AS target_table,
-                            ccu.column_name AS target_column
+                            pk_kcu.table_name AS target_table,
+                            pk_kcu.column_name AS target_column
                         FROM information_schema.table_constraints tc
+                        JOIN information_schema.referential_constraints rc
+                          ON tc.constraint_name = rc.constraint_name
+                         AND tc.table_schema = rc.constraint_schema
                         JOIN information_schema.key_column_usage kcu
                           ON tc.constraint_name = kcu.constraint_name
                          AND tc.table_schema = kcu.table_schema
-                        JOIN information_schema.constraint_column_usage ccu
-                          ON ccu.constraint_name = tc.constraint_name
-                         AND ccu.table_schema = tc.table_schema
+                        JOIN information_schema.key_column_usage pk_kcu
+                          ON rc.unique_constraint_name = pk_kcu.constraint_name
+                         AND rc.unique_constraint_schema = pk_kcu.table_schema
+                         AND kcu.position_in_unique_constraint = pk_kcu.ordinal_position
                         WHERE tc.table_schema = %s
                           AND tc.constraint_type = 'FOREIGN KEY'
                         ORDER BY kcu.table_name, kcu.ordinal_position
@@ -382,6 +386,22 @@ class SQLConnector:
                         (schema_filter,),
                     )
                     fks_raw = cur.fetchall()
+
+                    # Extraer valores de tipos ENUM definidos con CREATE TYPE ... AS ENUM en PostgreSQL
+                    cur.execute(
+                        """
+                        SELECT t.typname AS enum_name, e.enumlabel AS enum_value
+                        FROM pg_type t
+                        JOIN pg_enum e ON t.oid = e.enumtypid
+                        JOIN pg_namespace n ON n.oid = t.typnamespace
+                        WHERE n.nspname = %s
+                        ORDER BY t.typname, e.enumsortorder
+                        """,
+                        (schema_filter,),
+                    )
+                    pg_enums_map: dict[str, list[str]] = {}
+                    for erow in cur.fetchall():
+                        pg_enums_map.setdefault(erow["enum_name"], []).append(erow["enum_value"])
 
                     cur.execute(
                         """
@@ -402,6 +422,7 @@ class SQLConnector:
                     checks_raw = cur.fetchall()
 
                 else:
+                    pg_enums_map = {}
                     db_name = cfg.mysql_db
                     cur.execute(
                         """
@@ -506,16 +527,25 @@ class SQLConnector:
                 for tname in table_names
             }
 
+            # Agrupar restricciones PRIMARY KEY y UNIQUE por nombre para distinguir simples vs compuestas
+            constraints_grouped: dict[tuple[str, str, str], list[str]] = {}
             for row in pk_unique_raw:
                 tname = row["table_name"]
                 if tname not in tables:
                     continue
-                if row["constraint_type"] == "PRIMARY KEY":
-                    if row["column_name"] not in tables[tname]["primary_keys"]:
-                        tables[tname]["primary_keys"].append(row["column_name"])
-                elif row["constraint_type"] == "UNIQUE":
-                    if row["column_name"] not in tables[tname]["unique_columns"]:
-                        tables[tname]["unique_columns"].append(row["column_name"])
+                key = (tname, row["constraint_type"], row["constraint_name"])
+                if row["column_name"] not in constraints_grouped.setdefault(key, []):
+                    constraints_grouped[key].append(row["column_name"])
+
+            for (tname, ctype, _cname), col_list in constraints_grouped.items():
+                if ctype == "PRIMARY KEY":
+                    tables[tname]["primary_keys"] = col_list
+                    if len(col_list) == 1 and col_list[0] not in tables[tname]["unique_columns"]:
+                        tables[tname]["unique_columns"].append(col_list[0])
+                elif ctype == "UNIQUE":
+                    # Solo marcar unicidad individual si la restricción UNIQUE aplica a 1 sola columna
+                    if len(col_list) == 1 and col_list[0] not in tables[tname]["unique_columns"]:
+                        tables[tname]["unique_columns"].append(col_list[0])
 
             all_fks: list[dict[str, str]] = []
             for fk in fks_raw:
@@ -556,11 +586,18 @@ class SQLConnector:
                     or is_identity
                 )
                 cname = col["column_name"]
+                udt_raw = str(col.get("udt_name") or col["data_type"])
+                if dialect == "postgresql" and udt_raw in pg_enums_map:
+                    quoted_vals = ",".join(f"'{v}'" for v in pg_enums_map[udt_raw])
+                    normalized_raw_type = f"enum({quoted_vals})"
+                else:
+                    normalized_raw_type = udt_raw.lower()
+
                 tables[tname]["columns"].append(
                     {
                         "name": cname,
                         "data_type": str(col["data_type"]).lower(),
-                        "raw_type": str(col.get("udt_name") or col["data_type"]).lower(),
+                        "raw_type": normalized_raw_type,
                         "is_nullable": str(col["is_nullable"]).upper() == "YES",
                         "default": col.get("column_default"),
                         "max_length": col.get("character_maximum_length"),
@@ -568,8 +605,7 @@ class SQLConnector:
                         "numeric_scale": col.get("numeric_scale"),
                         "is_auto_increment": is_auto,
                         "is_primary_key": cname in tables[tname]["primary_keys"],
-                        "is_unique": cname in tables[tname]["unique_columns"]
-                        or cname in tables[tname]["primary_keys"],
+                        "is_unique": cname in tables[tname]["unique_columns"],
                     }
                 )
 
