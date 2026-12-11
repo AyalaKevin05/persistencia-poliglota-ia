@@ -1,12 +1,9 @@
 {
   "name": "Persistencia Poliglota con Agentes de IA",
-  "dockerComposeFile": [
-    "../docker-compose.yml",
-    "docker-compose.codespaces.yml"
-  ],
+  "dockerComposeFile": "docker-compose.codespaces.yml",
   "service": "app",
   "workspaceFolder": "/workspaces/persistencia-poliglota-ia",
-  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt",
+  "postCreateCommand": "python3 -m pip install --no-cache-dir -r requirements.txt",
   "forwardPorts": [8000, 7474, 7687],
   "portsAttributes": {
     "8000": {

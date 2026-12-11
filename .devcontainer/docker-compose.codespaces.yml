@@ -4,3 +4,54 @@ services:
     volumes:
       - ..:/workspaces/persistencia-poliglota-ia:cached
     command: sleep infinity
+    depends_on:
+      - postgres
+      - mysql
+      - mongodb
+      - cassandra
+      - neo4j
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: poliglota_user
+      POSTGRES_PASSWORD: poliglota_pass
+      POSTGRES_DB: poliglota_sandbox
+
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command: --default-authentication-plugin=mysql_native_password --sql-mode="STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+    environment:
+      MYSQL_ROOT_PASSWORD: root_poliglota_pass
+      MYSQL_DATABASE: poliglota_sandbox
+      MYSQL_USER: poliglota_user
+      MYSQL_PASSWORD: poliglota_pass
+
+  mongodb:
+    image: mongo:7.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: poliglota_admin
+      MONGO_INITDB_ROOT_PASSWORD: poliglota_pass
+
+  cassandra:
+    image: cassandra:4.1
+    restart: unless-stopped
+    environment:
+      CASSANDRA_CLUSTER_NAME: PoliglotaCluster
+      MAX_HEAP_SIZE: 384M
+      HEAP_NEWSIZE: 96M
+
+  neo4j:
+    image: neo4j:5-community
+    restart: unless-stopped
+    environment:
+      NEO4J_AUTH: neo4j/poliglota_pass
+      NEO4J_server_memory_heap_initial__size: 192m
+      NEO4J_server_memory_heap_max__size: 384m
+      NEO4J_server_memory_pagecache_size: 96m
+    ports:
+      - "7474:7474"
+      - "7687:7687"
